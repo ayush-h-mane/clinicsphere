@@ -1,0 +1,41 @@
+# =============================================================================
+# ClinicSphere — Stock Caddy Configuration Template (Path B: Cloudflare Tunnel)
+# =============================================================================
+# Security Boundary (CLOSURE-F1 / INFRA-F1 / INFRA-F2):
+# - ZERO public inbound ports 80/443 and ZERO host loopback (127.0.0.1) listener.
+# - Caddy sits on isolated internal-only Docker network `tunnel_net` (172.30.10.3)
+#   and trusts ONLY the exact pinned /32 IP of `cloudflared` (172.30.10.2/32).
+# - Explicitly overrides default X-Forwarded-For with `client_ip_headers CF-Connecting-IP`.
+# - Strips ALL raw forwarding headers before proxying over `app_net` to FastAPI
+#   and emits ONE canonical overwritten header: `X-Verified-Client-IP`.
+# =============================================================================
+
+{
+	auto_https off
+	servers {
+		trusted_proxies static 172.30.10.2/32
+		trusted_proxies_strict
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
+http://172.30.10.3:8080 {
+	bind 172.30.10.3
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy 172.30.20.3:8000 {
+		# Remove ALL client-supplied raw/spoofable forwarding headers
+		header_up -CF-Connecting-IP
+		header_up -X-Real-IP
+		header_up -Forwarded
+		# Overwrite X-Forwarded-For and emit single canonical verified client IP
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Verified-Client-IP {client_ip}
+	}
+}

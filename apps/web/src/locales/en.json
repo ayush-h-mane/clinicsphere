@@ -1,0 +1,44 @@
+{
+  "app": {
+    "name": "ClinicSphere",
+    "subtitle": "Multi-Clinic Healthcare Management Platform",
+    "phaseBadge": "Phase 1 Foundation",
+    "languageLabel": "Language"
+  },
+  "auth": {
+    "signInTitle": "Sign in to ClinicSphere",
+    "email": "Work email",
+    "password": "Password",
+    "signInButton": "Sign in",
+    "forgotPassword": "Forgot password?",
+    "sendResetLink": "Send reset link",
+    "backToSignIn": "Back to sign in",
+    "resetSent": "If an active account matches that email, a password reset link has been sent.",
+    "mfaTitle": "Two-factor verification required",
+    "mfaHint": "Enter the 6-digit code from your authenticator app to elevate this session to AAL2.",
+    "mfaCode": "Verification code",
+    "verifyMfa": "Verify code",
+    "resetTitle": "Set a new password",
+    "newPassword": "New password (minimum 12 characters)",
+    "confirmReset": "Update password",
+    "signOut": "Sign out",
+    "signOutAll": "Sign out all devices"
+  },
+  "security": {
+    "lockedTitle": "Session cleared for privacy",
+    "lockedBody": "Cached clinical data in this tab was cleared immediately due to a security event ({{reason}}).",
+    "returnToSignIn": "Return to sign in",
+    "zeroPhiNotice": "Zero-PHI browser mode active: tokens remain in RAM only and never persist to browser storage."
+  },
+  "workspace": {
+    "foundationTitle": "Phase 1 Foundation Workspace",
+    "foundationDescription": "Authentication proxy, single-active-clinic enforcement (ADR-03), cross-tab cache invalidation, and health checks are active. Clinical modules (Patients, Appointments, EMR, Billing) are scheduled for later phases.",
+    "activeClinicLabel": "Active clinic ID",
+    "switchClinicTitle": "Switch active clinic (ADR-03)",
+    "switchClinicWarning": "Switching clinics invalidates access to the previous clinic across all your devices and browser tabs.",
+    "switchClinicPlaceholder": "Target clinic UUID",
+    "switchClinicButton": "Switch active clinic",
+    "healthStatus": "API readiness",
+    "sessionVersion": "Clinic session version"
+  }
+}

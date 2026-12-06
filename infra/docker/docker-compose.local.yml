@@ -1,0 +1,95 @@
+# =============================================================================
+# ClinicSphere — Local Development & Isolated-Network Topology Template
+# =============================================================================
+# Implements ADR-14, Q7 (Path B Cloudflare Tunnel isolated container networks),
+# and CLOSURE-F1 through CLOSURE-F4 (single-container 32 MB tmpfs SQLite WAL).
+#
+# Local development ONLY — synthetic data ONLY. Do NOT use dev passwords in prod.
+# =============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: dev_postgres_change_me
+      POSTGRES_DB: clinicsphere_dev
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg16_local_data:/var/lib/postgresql/data
+      - ./postgres/01_roles_and_extensions.sql:/docker-entrypoint-initdb.d/01_roles_and_extensions.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d clinicsphere_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      db_net:
+
+  api:
+    build:
+      context: ../../apps/api
+      dockerfile: Dockerfile
+    env_file:
+      - ../../apps/api/.env
+    # Single FastAPI container running 2-4 Uvicorn workers sharing ONE 32 MB tmpfs
+    # mount (NEVER separate container-local tmpfs volumes across multiple containers!)
+    tmpfs:
+      - /run/clinicsphere:size=32m,mode=0700
+    # Zero host ports published in isolated Path B topology!
+    # For direct local debugging without Caddy, override via docker-compose.override.yml.
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      app_net:
+        ipv4_address: 172.30.20.3
+      db_net:
+
+  caddy:
+    # Stock official pinned Caddy binary (zero custom xcaddy plugin required in MVP!)
+    image: caddy:2.8.4-alpine
+    volumes:
+      - ./Caddyfile.tunnel.example:/etc/caddy/Caddyfile:ro
+    # Zero host ports published under Path B Tunnel topology (prevents host loopback spoofing!)
+    depends_on:
+      - api
+    networks:
+      tunnel_net:
+        ipv4_address: 172.30.10.3
+      app_net:
+        ipv4_address: 172.30.20.2
+
+  # Uncomment ONLY when connecting an authorized non-production staging tunnel token:
+  # cloudflared:
+  #   image: cloudflare/cloudflared:2024.12.2
+  #   command: tunnel --no-autoupdate run
+  #   environment:
+  #     TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set in untracked .env}
+  #   depends_on:
+  #     - caddy
+  #   networks:
+  #     tunnel_net:
+  #       ipv4_address: 172.30.10.2
+  #     egress_net:
+
+networks:
+  # Isolated internal-only network strictly for cloudflared <-> caddy (CLOSURE-F1)
+  tunnel_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.10.0/29
+  # Separate isolated internal-only network strictly for caddy <-> fastapi
+  app_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.20.0/29
+  db_net:
+    internal: true
+  egress_net:
+
+volumes:
+  pg16_local_data:

@@ -1,0 +1,103 @@
+name: ClinicSphere Phase 1 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-ci:
+    name: Backend Lint, AST SQLi Ban, Unit & Real PostgreSQL 16 Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: clinicsphere_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d clinicsphere_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        working-directory: apps/api
+        run: pip install -e ".[dev]"
+
+      - name: Run Ruff lint
+        working-directory: apps/api
+        run: ruff check app tests scripts
+
+      - name: Run AST SQL-injection safety check
+        working-directory: apps/api
+        run: python scripts/check_ast_sql_safety.py
+
+      - name: Provision 4 least-privilege PostgreSQL 16 roles & extensions
+        env:
+          PGPASSWORD: ci_postgres_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d clinicsphere_ci -f infra/docker/postgres/01_roles_and_extensions.sql
+
+      - name: Run Alembic migrations up, down, and up as clinicsphere_migrator
+        working-directory: apps/api
+        env:
+          MIGRATION_DATABASE_URL: postgresql+asyncpg://clinicsphere_migrator:dev_migrator_change_me@127.0.0.1:5432/clinicsphere_ci
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+
+      - name: Run complete pytest suite (including real PostgreSQL 16 RLS tests)
+        working-directory: apps/api
+        env:
+          APP_ENV: test
+          DATABASE_URL: postgresql+asyncpg://clinicsphere_app:dev_app_change_me@127.0.0.1:5432/clinicsphere_ci
+          MIGRATION_DATABASE_URL: postgresql+asyncpg://clinicsphere_migrator:dev_migrator_change_me@127.0.0.1:5432/clinicsphere_ci
+          PG16_TEST_DATABASE_URL: postgresql+asyncpg://clinicsphere_app:dev_app_change_me@127.0.0.1:5432/clinicsphere_ci
+          PG16_MIGRATOR_DATABASE_URL: postgresql+asyncpg://clinicsphere_migrator:dev_migrator_change_me@127.0.0.1:5432/clinicsphere_ci
+          PG16_ANON_DATABASE_URL: postgresql+asyncpg://anon:dev_anon_change_me@127.0.0.1:5432/clinicsphere_ci
+        run: pytest -v
+
+  frontend-ci:
+    name: Frontend Security Scan, Typecheck, Vitest & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        working-directory: apps/web
+        run: npm install
+
+      - name: Run static service_role & browser-token persistence scan
+        working-directory: apps/web
+        run: npm run security-check
+
+      - name: TypeScript strict type-check
+        working-directory: apps/web
+        run: npm run typecheck
+
+      - name: Run Vitest unit & security tests
+        working-directory: apps/web
+        run: npm test
+
+      - name: Verify production Vite build
+        working-directory: apps/web
+        run: npm run build
