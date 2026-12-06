@@ -8,8 +8,9 @@ Create Date: 2026-12-07
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision = "0001_phase1_domain_a"
 down_revision = None
@@ -24,8 +25,12 @@ def upgrade() -> None:
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True, nullable=False),
         sa.Column("email", postgresql.CITEXT(), nullable=False, unique=True),
         sa.Column("phone", sa.String(length=20), nullable=True),
-        sa.Column("status", sa.String(length=20), nullable=False, server_default=sa.text("'active'")),
-        sa.Column("is_platform_admin", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column(
+            "status", sa.String(length=20), nullable=False, server_default=sa.text("'active'")
+        ),
+        sa.Column(
+            "is_platform_admin", sa.Boolean(), nullable=False, server_default=sa.text("false")
+        ),
         sa.Column("last_active_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
             "created_at",
@@ -156,22 +161,25 @@ def upgrade() -> None:
         ),
     )
 
-    # 2. Least-Privilege Table Grants (NO DELETE granted on Domain A!)
+    # 2. Least-Privilege Table Grants (individual statements for asyncpg; NO DELETE granted!)
+    op.execute("REVOKE ALL ON TABLE users, user_profiles, user_security_settings FROM PUBLIC")
     op.execute(
-        """
-        REVOKE ALL ON TABLE users, user_profiles, user_security_settings FROM PUBLIC;
-        GRANT SELECT, INSERT, UPDATE ON TABLE users, user_profiles, user_security_settings
-            TO clinicsphere_app;
-        GRANT SELECT (id, email, status) ON TABLE users TO clinicsphere_worker;
-        GRANT SELECT (user_id, full_name, preferred_locale) ON TABLE user_profiles
-            TO clinicsphere_worker;
-        """
+        "GRANT SELECT, INSERT, UPDATE ON TABLE users, user_profiles, user_security_settings"
+        " TO clinicsphere_app"
+    )
+    op.execute("GRANT SELECT (id, email, status) ON TABLE users TO clinicsphere_worker")
+    op.execute(
+        "GRANT SELECT (user_id, full_name, preferred_locale) ON TABLE user_profiles"
+        " TO clinicsphere_worker"
     )
 
     # 3. ENABLE + FORCE ROW LEVEL SECURITY (Fail-Closed NULLIF parsing!)
-    for tbl in ("users", "user_profiles", "user_security_settings"):
-        op.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY;")
-        op.execute(f"ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY;")
+    op.execute("ALTER TABLE users ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE users FORCE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE user_profiles ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE user_profiles FORCE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE user_security_settings ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE user_security_settings FORCE ROW LEVEL SECURITY")
 
     # Fail-closed policies for Domain A (`auth_discovery`, `patient_portal`, `platform_admin`)
     op.execute(
@@ -179,17 +187,25 @@ def upgrade() -> None:
         CREATE POLICY users_self_select ON users
             FOR SELECT
             USING (
-                current_setting('app.request_contour', true) IN ('auth_discovery', 'tenant_staff', 'patient_portal')
+                current_setting('app.request_contour', true)
+                    IN ('auth_discovery', 'tenant_staff', 'patient_portal')
                 AND id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
-            );
-
+            )
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY users_self_insert ON users
             FOR INSERT
             WITH CHECK (
-                current_setting('app.request_contour', true) IN ('auth_discovery', 'platform_admin')
+                current_setting('app.request_contour', true)
+                    IN ('auth_discovery', 'platform_admin')
                 AND id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
-            );
-
+            )
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY users_self_update ON users
             FOR UPDATE
             USING (
@@ -199,56 +215,86 @@ def upgrade() -> None:
             WITH CHECK (
                 current_setting('app.request_contour', true) = 'auth_discovery'
                 AND id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
-            );
-
+            )
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY users_platform_admin_all ON users
             FOR ALL
             USING (current_setting('app.request_contour', true) = 'platform_admin')
-            WITH CHECK (current_setting('app.request_contour', true) = 'platform_admin');
-
+            WITH CHECK (current_setting('app.request_contour', true) = 'platform_admin')
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY user_profiles_self_select ON user_profiles
             FOR SELECT
             USING (
-                current_setting('app.request_contour', true) IN ('auth_discovery', 'tenant_staff', 'patient_portal')
+                current_setting('app.request_contour', true)
+                    IN ('auth_discovery', 'tenant_staff', 'patient_portal')
                 AND user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
-            );
-
+            )
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY user_profiles_self_write ON user_profiles
             FOR INSERT
             WITH CHECK (
-                current_setting('app.request_contour', true) IN ('auth_discovery', 'platform_admin')
+                current_setting('app.request_contour', true)
+                    IN ('auth_discovery', 'platform_admin')
                 AND user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
-            );
-
+            )
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY user_profiles_self_update ON user_profiles
             FOR UPDATE
             USING (
-                current_setting('app.request_contour', true) IN ('auth_discovery', 'tenant_staff', 'patient_portal')
+                current_setting('app.request_contour', true)
+                    IN ('auth_discovery', 'tenant_staff', 'patient_portal')
                 AND user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
             )
             WITH CHECK (
-                current_setting('app.request_contour', true) IN ('auth_discovery', 'tenant_staff', 'patient_portal')
+                current_setting('app.request_contour', true)
+                    IN ('auth_discovery', 'tenant_staff', 'patient_portal')
                 AND user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
-            );
-
+            )
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY user_profiles_platform_admin_select ON user_profiles
             FOR SELECT
-            USING (current_setting('app.request_contour', true) = 'platform_admin');
-
+            USING (current_setting('app.request_contour', true) = 'platform_admin')
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY user_security_self_select ON user_security_settings
             FOR SELECT
             USING (
-                current_setting('app.request_contour', true) IN ('auth_discovery', 'patient_portal')
+                current_setting('app.request_contour', true)
+                    IN ('auth_discovery', 'patient_portal')
                 AND user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
-            );
-
+            )
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY user_security_self_insert ON user_security_settings
             FOR INSERT
             WITH CHECK (
-                current_setting('app.request_contour', true) IN ('auth_discovery', 'platform_admin')
+                current_setting('app.request_contour', true)
+                    IN ('auth_discovery', 'platform_admin')
                 AND user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
-            );
-
+            )
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY user_security_self_update ON user_security_settings
             FOR UPDATE
             USING (
@@ -258,12 +304,15 @@ def upgrade() -> None:
             WITH CHECK (
                 current_setting('app.request_contour', true) = 'auth_discovery'
                 AND user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
-            );
-
+            )
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY user_security_platform_admin_all ON user_security_settings
             FOR ALL
             USING (current_setting('app.request_contour', true) = 'platform_admin')
-            WITH CHECK (current_setting('app.request_contour', true) = 'platform_admin');
+            WITH CHECK (current_setting('app.request_contour', true) = 'platform_admin')
         """
     )
 

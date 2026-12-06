@@ -67,8 +67,9 @@ jobs:
           DATABASE_URL: postgresql+asyncpg://clinicsphere_app:dev_app_change_me@127.0.0.1:5432/clinicsphere_ci
           MIGRATION_DATABASE_URL: postgresql+asyncpg://clinicsphere_migrator:dev_migrator_change_me@127.0.0.1:5432/clinicsphere_ci
           PG16_TEST_DATABASE_URL: postgresql+asyncpg://clinicsphere_app:dev_app_change_me@127.0.0.1:5432/clinicsphere_ci
-          PG16_MIGRATOR_DATABASE_URL: postgresql+asyncpg://clinicsphere_migrator:dev_migrator_change_me@127.0.0.1:5432/clinicsphere_ci
+          PG16_ADMIN_DATABASE_URL: postgresql+asyncpg://postgres:ci_postgres_password@127.0.0.1:5432/clinicsphere_ci
           PG16_ANON_DATABASE_URL: postgresql+asyncpg://anon:dev_anon_change_me@127.0.0.1:5432/clinicsphere_ci
+          PG16_AUTHENTICATED_DATABASE_URL: postgresql+asyncpg://authenticated:dev_authenticated_change_me@127.0.0.1:5432/clinicsphere_ci
         run: pytest -v
 
   frontend-ci:
