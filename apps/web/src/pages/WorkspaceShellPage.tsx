@@ -3,7 +3,7 @@ import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useParams } from "react-router-dom";
 
-import { ApiProblemError, authApi } from "../lib/apiClient";
+import { ApiProblemError, authApi, clinicApi } from "../lib/apiClient";
 import { setAuthSessionState } from "../lib/authMemory";
 import { switchAppLocale, type SupportedLocale } from "../lib/i18n";
 import { queryKeys } from "../lib/queryKeys";
@@ -34,29 +34,25 @@ export function WorkspaceShellPage({ contour, securityChannel }: WorkspaceShellP
     queryFn: ({ signal }) => authApi.me(signal),
   });
 
-  async function handleLogout(allDevices: boolean) {
-    setActionError(null);
-    try {
-      if (allDevices) {
-        await authApi.logoutAll();
-      } else {
-        await authApi.logout();
-      }
-    } finally {
-      const ev = allDevices ? "LOGOUT_ALL" : "LOGOUT";
-      securityChannel.broadcast(ev);
-      await securityChannel.applyLocalEvent(ev);
-      securityChannel.acknowledgeBarrier();
-      navigate("/login", { replace: true });
-    }
-  }
+  const activeClinicId = meQuery.data?.clinic_context.active_clinic_id ?? null;
 
-  async function handleClinicSwitch(e: FormEvent) {
-    e.preventDefault();
+  const clinicProfileQuery = useQuery({
+    queryKey: queryKeys.clinic.profile(activeClinicId ?? "none"),
+    queryFn: ({ signal }) => clinicApi.getProfile(activeClinicId!, signal),
+    enabled: Boolean(activeClinicId),
+  });
+
+  const clinicMembersQuery = useQuery({
+    queryKey: queryKeys.clinic.members(activeClinicId ?? "none"),
+    queryFn: ({ signal }) => clinicApi.listMembers(activeClinicId!, signal),
+    enabled: Boolean(activeClinicId),
+  });
+
+  async function performClinicSwitch(nextClinicId: string) {
     setActionError(null);
     setActionInfo(null);
     try {
-      const res = await authApi.switchActiveClinic(targetClinicId.trim());
+      const res = await authApi.switchActiveClinic(nextClinicId);
       setAuthSessionState({
         accessToken: res.access_token,
         sessionBindingToken: res.session_binding_token,
@@ -78,6 +74,28 @@ export function WorkspaceShellPage({ contour, securityChannel }: WorkspaceShellP
     } catch (err) {
       setActionError(err instanceof ApiProblemError ? err.detail : "Clinic switch failed.");
     }
+  }
+
+  async function handleLogout(allDevices: boolean) {
+    setActionError(null);
+    try {
+      if (allDevices) {
+        await authApi.logoutAll();
+      } else {
+        await authApi.logout();
+      }
+    } finally {
+      const ev = allDevices ? "LOGOUT_ALL" : "LOGOUT";
+      securityChannel.broadcast(ev);
+      await securityChannel.applyLocalEvent(ev);
+      securityChannel.acknowledgeBarrier();
+      navigate("/login", { replace: true });
+    }
+  }
+
+  async function handleClinicSwitch(e: FormEvent) {
+    e.preventDefault();
+    await performClinicSwitch(targetClinicId.trim());
   }
 
   return (
@@ -140,6 +158,35 @@ export function WorkspaceShellPage({ contour, securityChannel }: WorkspaceShellP
         <section className="cs-card">
           <h2>{t("workspace.switchClinicTitle")}</h2>
           <p className="cs-muted">{t("workspace.switchClinicWarning")}</p>
+          {meQuery.data && meQuery.data.memberships.length > 0 && (
+            <ul className="cs-member-list">
+              {meQuery.data.memberships.map((m) => {
+                const isActive = m.clinic_id === activeClinicId;
+                const canSwitch =
+                  m.membership_status === "active" && m.clinic_status === "active";
+                return (
+                  <li key={m.membership_id} className="cs-member-row">
+                    <div>
+                      <strong>{m.clinic_name}</strong>{" "}
+                      <span className="cs-contour-pill">({m.clinic_slug})</span>
+                      <div className="cs-muted">
+                        Roles: {m.roles.join(", ") || "none"} · Membership: {m.membership_status} ·
+                        Clinic: {m.clinic_status}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={isActive ? "cs-btn cs-btn-secondary" : "cs-btn cs-btn-primary"}
+                      disabled={!canSwitch}
+                      onClick={() => void performClinicSwitch(m.clinic_id)}
+                    >
+                      {isActive ? "Active" : t("workspace.switchClinicButton")}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
           <form onSubmit={handleClinicSwitch} className="cs-inline-form">
             <input
               type="text"
@@ -155,6 +202,34 @@ export function WorkspaceShellPage({ contour, securityChannel }: WorkspaceShellP
           {actionError && <p className="cs-alert cs-alert-error" role="alert">{actionError}</p>}
           {actionInfo && <p className="cs-alert cs-alert-info">{actionInfo}</p>}
         </section>
+
+        {activeClinicId && (
+          <section className="cs-card">
+            <h2>{clinicProfileQuery.data?.name ?? "Active Clinic"}</h2>
+            {clinicProfileQuery.data && (
+              <p className="cs-muted">
+                {clinicProfileQuery.data.clinic_code} · {clinicProfileQuery.data.city},{" "}
+                {clinicProfileQuery.data.state} · {clinicProfileQuery.data.timezone}
+              </p>
+            )}
+            {clinicMembersQuery.data && (
+              <ul className="cs-member-list">
+                {clinicMembersQuery.data.items.map((member) => (
+                  <li key={member.membership_id} className="cs-member-row">
+                    <div>
+                      <strong>{member.full_name}</strong>{" "}
+                      <span className="cs-contour-pill">{member.email}</span>
+                      <div className="cs-muted">
+                        Roles: {member.roles.join(", ")} · Status: {member.status} · v
+                        {member.auth_version}
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
       </main>
     </div>
   );

@@ -62,6 +62,19 @@ export interface ActiveClinicSwitchResponse {
   other_sessions_revoked: boolean;
 }
 
+export interface UserClinicMembership {
+  membership_id: string;
+  clinic_id: string;
+  clinic_slug: string;
+  clinic_code: string;
+  clinic_name: string;
+  clinic_status: string;
+  membership_status: string;
+  auth_version: number;
+  roles: string[];
+  permissions: string[];
+}
+
 export interface AuthMeResponse {
   user_id: string;
   email: string;
@@ -82,6 +95,42 @@ export interface AuthMeResponse {
     active_clinic_session_version: number;
     active_clinic_switched_at: string | null;
   };
+  memberships: UserClinicMembership[];
+}
+
+export interface ClinicProfileResponse {
+  id: string;
+  slug: string;
+  clinic_code: string;
+  name: string;
+  legal_name: string | null;
+  city: string;
+  state: string;
+  timezone: string;
+  default_locale: "en" | "kn";
+  status: string;
+  dpa_accepted_at: string | null;
+  dpa_version: string | null;
+}
+
+export interface ClinicMemberResponse {
+  membership_id: string;
+  clinic_id: string;
+  user_id: string;
+  email: string;
+  full_name: string;
+  status: "active" | "suspended" | "revoked";
+  auth_version: number;
+  access_revoked_at: string | null;
+  joined_at: string;
+  suspended_at: string | null;
+  suspension_reason: string | null;
+  roles: string[];
+}
+
+export interface ClinicMembersListResponse {
+  clinic_id: string;
+  items: ClinicMemberResponse[];
 }
 
 export interface HealthReadyResponse {
@@ -264,4 +313,26 @@ export const authApi = {
     apiRequest<{ status: string; message: string }>("/api/v1/auth/logout-all", {
       method: "POST",
     }),
+};
+
+export const clinicApi = {
+  getProfile: (clinicId: string, signal?: AbortSignal) =>
+    apiRequest<ClinicProfileResponse>(`/api/v1/clinics/${clinicId}/profile`, { signal }),
+
+  listMembers: (clinicId: string, signal?: AbortSignal) =>
+    apiRequest<ClinicMembersListResponse>(`/api/v1/clinics/${clinicId}/members`, { signal }),
+
+  updateMember: (
+    clinicId: string,
+    membershipId: string,
+    payload: {
+      status?: "active" | "suspended" | "revoked";
+      role_codes?: string[];
+      suspension_reason?: string;
+    },
+  ) =>
+    apiRequest<ClinicMemberResponse>(
+      `/api/v1/clinics/${clinicId}/members/${membershipId}`,
+      { method: "PATCH", body: payload },
+    ),
 };

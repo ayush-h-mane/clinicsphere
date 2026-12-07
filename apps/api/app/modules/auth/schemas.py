@@ -99,6 +99,19 @@ class ActiveClinicContextResponse(BaseModel):
     active_clinic_switched_at: datetime | None
 
 
+class UserClinicMembershipResponse(BaseModel):
+    membership_id: uuid.UUID
+    clinic_id: uuid.UUID
+    clinic_slug: str
+    clinic_code: str
+    clinic_name: str
+    clinic_status: str
+    membership_status: str
+    auth_version: int
+    roles: list[str]
+    permissions: list[str]
+
+
 class AuthMeResponse(BaseModel):
     user_id: uuid.UUID
     email: str
@@ -110,6 +123,7 @@ class AuthMeResponse(BaseModel):
     idle_timeout_minutes: int
     profile: UserProfileResponse
     clinic_context: ActiveClinicContextResponse
+    memberships: list[UserClinicMembershipResponse] = Field(default_factory=list)
 
 
 class AuthTokenResponse(BaseModel):
@@ -175,4 +189,6 @@ class ClinicSessionCheckResponse(BaseModel):
     user_id: uuid.UUID
     aal: Literal["aal1", "aal2"]
     active_clinic_session_version: int
+    membership_auth_version: int
+    roles: list[str]
     status: str = "active_clinic_verified"

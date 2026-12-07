@@ -14,6 +14,8 @@ from alembic import context
 from app.core.config import get_settings
 from app.core.db.base import Base
 from app.modules.auth import models as _auth_models  # noqa: F401
+from app.modules.rbac import models as _rbac_models  # noqa: F401
+from app.modules.tenants import models as _tenant_models  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

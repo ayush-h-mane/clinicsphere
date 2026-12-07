@@ -1,4 +1,4 @@
-"""Shared backend test fixtures: real RS256 JWKS keypair, mock GoTrue client & atomic repo.
+"""Shared backend test fixtures: real RS256 JWKS keypair, mock GoTrue client & atomic repos.
 
 Honesty note regarding Supabase Auth (GoTrue):
 - `FakeSupabaseAuthClient` simulates verified GoTrue endpoints (stateless RS256 Access JWT
@@ -19,7 +19,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -40,13 +40,19 @@ from app.core.security.supabase_auth import (
     MfaEnrollResult,
     MfaFactorInfo,
 )
+from app.core.uuid7 import generate_uuid7
+from app.modules.auth.dependencies import TenantPrincipal
 from app.modules.auth.repository import (
+    ActiveClinicMembershipContext,
     AuthUserState,
     ClinicSwitchCommitResult,
     RepositoryAccountInactiveError,
     RepositoryConcurrentSwitchError,
     RepositoryMembershipRequiredError,
+    UserClinicMembershipSummary,
 )
+from app.modules.rbac.catalog import resolve_permissions_for_roles
+from app.modules.tenants.repository import ClinicMemberRecord, ClinicProfileRecord
 
 
 class RSATestKeyPair:
@@ -329,12 +335,43 @@ class FakeSupabaseAuthClient:
                 sess.revoked = True
 
 
+@dataclass(slots=True)
+class SyntheticClinic:
+    id: uuid.UUID
+    slug: str
+    clinic_code: str
+    name: str
+    status: str = "active"
+    legal_name: str | None = None
+    city: str = "Bengaluru"
+    state: str = "Karnataka"
+    timezone: str = "Asia/Kolkata"
+    default_locale: str = "en"
+    dpa_accepted_at: datetime | None = None
+    dpa_version: str | None = None
+
+
+@dataclass(slots=True)
+class SyntheticMembership:
+    id: uuid.UUID
+    clinic_id: uuid.UUID
+    user_id: uuid.UUID
+    status: str = "active"
+    auth_version: int = 1
+    access_revoked_at: datetime | None = None
+    joined_at: datetime = datetime(2026, 1, 1, tzinfo=UTC)
+    suspended_at: datetime | None = None
+    suspension_reason: str | None = None
+    roles: set[str] | None = None
+
+
 class InMemoryAuthRepository:
     """Synthetic in-memory repo with per-user asyncio.Lock simulating PG16 FOR UPDATE."""
 
     def __init__(self) -> None:
         self.users: dict[uuid.UUID, AuthUserState] = {}
-        self.memberships: dict[uuid.UUID, set[uuid.UUID]] = {}
+        self.clinics: dict[uuid.UUID, SyntheticClinic] = {}
+        self.memberships: dict[tuple[uuid.UUID, uuid.UUID], SyntheticMembership] = {}
         self._locks: dict[uuid.UUID, asyncio.Lock] = {}
         self.on_before_commit_lock: Callable[[], Awaitable[None]] | None = None
 
@@ -345,17 +382,65 @@ class InMemoryAuthRepository:
             self._locks[user_id] = lock
         return lock
 
+    def seed_clinic(self, clinic: SyntheticClinic) -> SyntheticClinic:
+        self.clinics[clinic.id] = clinic
+        return clinic
+
+    def seed_membership(
+        self,
+        *,
+        clinic_id: uuid.UUID,
+        user_id: uuid.UUID,
+        roles: set[str] | tuple[str, ...] = ("doctor",),
+        status: str = "active",
+        membership_id: uuid.UUID | None = None,
+    ) -> SyntheticMembership:
+        if clinic_id not in self.clinics:
+            short = clinic_id.hex[:6]
+            self.clinics[clinic_id] = SyntheticClinic(
+                id=clinic_id,
+                slug=f"clinic-{short}",
+                clinic_code=f"CS{short.upper()}",
+                name=f"Synthetic Clinic {short.upper()}",
+            )
+        rec = SyntheticMembership(
+            id=membership_id or generate_uuid7(),
+            clinic_id=clinic_id,
+            user_id=user_id,
+            status=status,
+            roles=set(roles),
+        )
+        self.memberships[(clinic_id, user_id)] = rec
+        return rec
+
     def seed_user(
         self,
         state: AuthUserState,
         *,
         clinic_ids: set[uuid.UUID] | None = None,
+        default_roles: tuple[str, ...] = ("doctor",),
     ) -> None:
         self.users[state.user_id] = state
-        self.memberships[state.user_id] = set(clinic_ids or set())
+        for cid in clinic_ids or set():
+            self.seed_membership(clinic_id=cid, user_id=state.user_id, roles=default_roles)
 
     def suspend_membership(self, user_id: uuid.UUID, clinic_id: uuid.UUID) -> None:
-        self.memberships.get(user_id, set()).discard(clinic_id)
+        rec = self.memberships.get((clinic_id, user_id))
+        if rec is not None:
+            rec.status = "suspended"
+            rec.auth_version += 1
+            rec.access_revoked_at = datetime.now(UTC)
+            rec.suspended_at = rec.access_revoked_at
+
+    def _is_active_member_sync(self, user_id: uuid.UUID, clinic_id: uuid.UUID) -> bool:
+        rec = self.memberships.get((clinic_id, user_id))
+        clinic = self.clinics.get(clinic_id)
+        return (
+            rec is not None
+            and clinic is not None
+            and rec.status == "active"
+            and clinic.status == "active"
+        )
 
     async def get_user_state(
         self, *, user_id: uuid.UUID, request_id: str
@@ -368,7 +453,54 @@ class InMemoryAuthRepository:
         self, *, user_id: uuid.UUID, clinic_id: uuid.UUID, request_id: str
     ) -> bool:
         _ = request_id
-        return clinic_id in self.memberships.get(user_id, set())
+        return self._is_active_member_sync(user_id, clinic_id)
+
+    async def list_user_memberships(
+        self, *, user_id: uuid.UUID, request_id: str
+    ) -> list[UserClinicMembershipSummary]:
+        _ = request_id
+        items: list[UserClinicMembershipSummary] = []
+        for (cid, uid), rec in self.memberships.items():
+            if uid != user_id:
+                continue
+            clinic = self.clinics.get(cid)
+            if clinic is None:
+                continue
+            items.append(
+                UserClinicMembershipSummary(
+                    membership_id=rec.id,
+                    clinic_id=clinic.id,
+                    clinic_slug=clinic.slug,
+                    clinic_code=clinic.clinic_code,
+                    clinic_name=clinic.name,
+                    clinic_status=clinic.status,
+                    membership_status=rec.status,
+                    auth_version=rec.auth_version,
+                    role_codes=tuple(sorted(rec.roles or set())),
+                )
+            )
+        items.sort(key=lambda x: x.clinic_name)
+        return items
+
+    async def get_clinic_membership_context(
+        self, *, user_id: uuid.UUID, clinic_id: uuid.UUID, request_id: str
+    ) -> ActiveClinicMembershipContext | None:
+        _ = request_id
+        rec = self.memberships.get((clinic_id, user_id))
+        clinic = self.clinics.get(clinic_id)
+        if rec is None or clinic is None:
+            return None
+        return ActiveClinicMembershipContext(
+            clinic_id=clinic.id,
+            clinic_slug=clinic.slug,
+            clinic_code=clinic.clinic_code,
+            clinic_name=clinic.name,
+            clinic_status=clinic.status,
+            membership_id=rec.id,
+            membership_status=rec.status,
+            auth_version=rec.auth_version,
+            role_codes=tuple(sorted(rec.roles or set())),
+        )
 
     async def set_sessions_revoked_before(
         self,
@@ -415,7 +547,7 @@ class InMemoryAuthRepository:
                 raise RepositoryAccountInactiveError("Account is not active.")
             if st.active_clinic_session_version != expected_version:
                 raise RepositoryConcurrentSwitchError("Clinic session version superseded.")
-            if target_clinic_id not in self.memberships.get(user_id, set()):
+            if not self._is_active_member_sync(user_id, target_clinic_id):
                 raise RepositoryMembershipRequiredError("Target clinic membership inactive.")
             if st.active_clinic_id == target_clinic_id:
                 return ClinicSwitchCommitResult(state=copy.copy(st), switched=False)
@@ -443,8 +575,7 @@ class InMemoryAuthRepository:
                 or st.active_clinic_id != target_clinic_id
             ):
                 raise RepositoryConcurrentSwitchError("Clinic switch superseded mid-flight.")
-            if target_clinic_id not in self.memberships.get(user_id, set()):
-                # Fail-closed rollback persisted before raising
+            if not self._is_active_member_sync(user_id, target_clinic_id):
                 st.active_clinic_id = None
                 st.active_clinic_session_version += 1
                 raise RepositoryMembershipRequiredError(
@@ -471,6 +602,196 @@ class InMemoryAuthRepository:
             if timezone is not None:
                 st.timezone = timezone.strip()
             return copy.copy(st)
+
+
+class InMemoryTenantRepository:
+    """Synthetic in-memory tenant repo sharing state with `InMemoryAuthRepository`."""
+
+    def __init__(self, auth_repo: InMemoryAuthRepository) -> None:
+        self._auth = auth_repo
+        self._clinic_locks: dict[uuid.UUID, asyncio.Lock] = {}
+        self.on_before_clinic_lock: Callable[[], Awaitable[None]] | None = None
+
+    def _clinic_lock(self, clinic_id: uuid.UUID) -> asyncio.Lock:
+        lock = self._clinic_locks.get(clinic_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._clinic_locks[clinic_id] = lock
+        return lock
+
+    async def get_clinic_profile(
+        self, *, tenant: TenantPrincipal, request_id: str
+    ) -> ClinicProfileRecord | None:
+        _ = request_id
+        cl = self._auth.clinics.get(tenant.clinic_id)
+        if cl is None:
+            return None
+        return ClinicProfileRecord(
+            id=cl.id,
+            slug=cl.slug,
+            clinic_code=cl.clinic_code,
+            name=cl.name,
+            legal_name=cl.legal_name,
+            city=cl.city,
+            state=cl.state,
+            timezone=cl.timezone,
+            default_locale=cl.default_locale,
+            status=cl.status,
+            dpa_accepted_at=cl.dpa_accepted_at,
+            dpa_version=cl.dpa_version,
+        )
+
+    async def list_clinic_members(
+        self, *, tenant: TenantPrincipal, request_id: str
+    ) -> list[ClinicMemberRecord]:
+        _ = request_id
+        records: list[ClinicMemberRecord] = []
+        for (cid, uid), rec in self._auth.memberships.items():
+            if cid != tenant.clinic_id:
+                continue
+            user = self._auth.users.get(uid)
+            if user is None:
+                continue
+            records.append(
+                ClinicMemberRecord(
+                    membership_id=rec.id,
+                    clinic_id=rec.clinic_id,
+                    user_id=user.user_id,
+                    email=user.email,
+                    full_name=user.full_name,
+                    status=rec.status,
+                    auth_version=rec.auth_version,
+                    access_revoked_at=rec.access_revoked_at,
+                    joined_at=rec.joined_at,
+                    suspended_at=rec.suspended_at,
+                    suspension_reason=rec.suspension_reason,
+                    role_codes=tuple(sorted(rec.roles or set())),
+                )
+            )
+        records.sort(key=lambda r: r.full_name)
+        return records
+
+    async def update_clinic_member(
+        self,
+        *,
+        tenant: TenantPrincipal,
+        membership_id: uuid.UUID,
+        status: str | None,
+        role_codes: list[str] | None,
+        suspension_reason: str | None,
+        request_id: str,
+    ) -> ClinicMemberRecord:
+        _ = request_id
+        if self.on_before_clinic_lock is not None:
+            await self.on_before_clinic_lock()
+        async with self._clinic_lock(tenant.clinic_id):
+            caller_membership_id = tenant.clinic_ctx.membership_id
+            caller = next(
+                (
+                    rec
+                    for (cid, _), rec in self._auth.memberships.items()
+                    if cid == tenant.clinic_id and rec.id == caller_membership_id
+                ),
+                None,
+            )
+            if caller is None or caller.status != "active":
+                raise ProblemError(
+                    status_code=403,
+                    code="CLINIC_MEMBERSHIP_REQUIRED",
+                    title="Active clinic membership required",
+                    detail="Your membership in this clinic is no longer active.",
+                )
+            caller_roles = tuple(sorted(caller.roles or set()))
+            if "staff:members:manage" not in resolve_permissions_for_roles(caller_roles):
+                raise ProblemError(
+                    status_code=403,
+                    code="INSUFFICIENT_PERMISSION",
+                    title="Insufficient permissions",
+                    detail="Missing required clinic permission 'staff:members:manage'.",
+                )
+
+            target = next(
+                (
+                    rec
+                    for (cid, _), rec in self._auth.memberships.items()
+                    if cid == tenant.clinic_id and rec.id == membership_id
+                ),
+                None,
+            )
+            if target is None:
+                raise ProblemError(
+                    status_code=404,
+                    code="MEMBER_NOT_FOUND",
+                    title="Member not found",
+                    detail="No clinic membership matches the requested ID in this clinic.",
+                )
+
+            current_roles = set(target.roles or set())
+            target_roles = set(role_codes) if role_codes is not None else set(current_roles)
+            target_status = status if status is not None else target.status
+            caller_is_owner = "clinic_owner" in caller_roles
+
+            if not caller_is_owner and (
+                "clinic_owner" in current_roles or "clinic_owner" in target_roles
+            ):
+                raise ProblemError(
+                    status_code=403,
+                    code="OWNER_ROLE_PROTECTED",
+                    title="Clinic owner role protected",
+                    detail="Only a clinic owner can modify or assign clinic owner memberships.",
+                )
+
+            was_active_owner = target.status == "active" and "clinic_owner" in current_roles
+            remains_active_owner = target_status == "active" and "clinic_owner" in target_roles
+            if was_active_owner and not remains_active_owner:
+                other_owners = sum(
+                    1
+                    for (cid, _), rec in self._auth.memberships.items()
+                    if cid == tenant.clinic_id
+                    and rec.id != target.id
+                    and rec.status == "active"
+                    and "clinic_owner" in (rec.roles or set())
+                )
+                if other_owners < 1:
+                    raise ProblemError(
+                        status_code=409,
+                        code="LAST_CLINIC_OWNER_PROTECTED",
+                        title="Cannot remove last clinic owner",
+                        detail="Assign another active clinic owner before modifying this one.",
+                    )
+
+            now = datetime.now(UTC)
+            if status is not None:
+                target.status = status
+                if status in {"suspended", "revoked"}:
+                    target.access_revoked_at = now
+                    target.suspended_at = now
+                    target.suspension_reason = (
+                        suspension_reason.strip() if suspension_reason else None
+                    )
+                elif status == "active":
+                    target.suspended_at = None
+                    target.suspension_reason = None
+
+            if role_codes is not None:
+                target.roles = set(target_roles)
+
+            target.auth_version += 1
+            user = self._auth.users[target.user_id]
+            return ClinicMemberRecord(
+                membership_id=target.id,
+                clinic_id=target.clinic_id,
+                user_id=user.user_id,
+                email=user.email,
+                full_name=user.full_name,
+                status=target.status,
+                auth_version=target.auth_version,
+                access_revoked_at=target.access_revoked_at,
+                joined_at=target.joined_at,
+                suspended_at=target.suspended_at,
+                suspension_reason=target.suspension_reason,
+                role_codes=tuple(sorted(target.roles or set())),
+            )
 
 
 @pytest.fixture

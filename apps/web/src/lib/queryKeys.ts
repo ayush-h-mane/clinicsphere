@@ -17,6 +17,8 @@ export const queryKeys = {
     all: () => ["clinic"] as const,
     scope: (clinicId: string) => ["clinic", clinicId] as const,
     sessionCheck: (clinicId: string) => ["clinic", clinicId, "session-check"] as const,
+    profile: (clinicId: string) => ["clinic", clinicId, "profile"] as const,
+    members: (clinicId: string) => ["clinic", clinicId, "members"] as const,
   },
   portal: {
     all: () => ["portal"] as const,

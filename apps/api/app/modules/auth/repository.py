@@ -1,15 +1,14 @@
-"""Domain A Identity & Security Settings Repository (PG 16 RLS-aware + atomic ADR-03 CAS).
+"""Domain A & Phase 2 Live Membership Repository (PG 16 RLS-aware + atomic ADR-03 CAS).
 
 All PostgreSQL operations run inside an explicit transaction after binding `auth_discovery`
 transaction-local RLS GUCs via `bind_tenant_context(...)`.
 
-Owner-modified ADR-03 concurrency & membership safety:
+Phase 2 upgrade:
+- Replaces the Phase 1 fail-closed membership stub with live PostgreSQL 16 queries against
+  `clinics`, `clinic_memberships`, `membership_roles`, and `roles` under `auth_discovery` RLS.
 - `commit_active_clinic_switch` serializes concurrent switches per user via `SELECT ... FOR UPDATE`,
-  verifies active account status and active clinic membership INSIDE the locked transaction, and
-  enforces compare-and-swap on `expected_version == active_clinic_session_version`.
-- `verify_or_rollback_post_switch` re-verifies active clinic membership after the GoTrue network
-  round-trip before FastAPI mints a session binding token; if membership was suspended mid-switch,
-  it clears `active_clinic_id` and advances `active_clinic_session_version` fail-closed.
+  verifies active account status and live active clinic/membership inside the locked transaction,
+  and enforces compare-and-swap on `active_clinic_session_version`.
 """
 
 from __future__ import annotations
@@ -24,6 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.db.tenant_context import TenantContext, bind_tenant_context
 from app.modules.auth.models import User, UserProfile, UserSecuritySettings
+from app.modules.rbac.models import MembershipRole, Role
+from app.modules.tenants.models import Clinic, ClinicMembership
 
 
 class RepositoryAccountInactiveError(Exception):
@@ -31,7 +32,7 @@ class RepositoryAccountInactiveError(Exception):
 
 
 class RepositoryMembershipRequiredError(Exception):
-    """Raised when caller lacks active membership in the target clinic."""
+    """Raised when caller lacks active membership in an active target clinic."""
 
 
 class RepositoryConcurrentSwitchError(Exception):
@@ -58,6 +59,32 @@ class AuthUserState:
 
 
 @dataclass(frozen=True, slots=True)
+class UserClinicMembershipSummary:
+    membership_id: uuid.UUID
+    clinic_id: uuid.UUID
+    clinic_slug: str
+    clinic_code: str
+    clinic_name: str
+    clinic_status: str
+    membership_status: str
+    auth_version: int
+    role_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveClinicMembershipContext:
+    clinic_id: uuid.UUID
+    clinic_slug: str
+    clinic_code: str
+    clinic_name: str
+    clinic_status: str
+    membership_id: uuid.UUID
+    membership_status: str
+    auth_version: int
+    role_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ClinicSwitchCommitResult:
     state: AuthUserState
     switched: bool
@@ -71,6 +98,14 @@ class AuthRepository(Protocol):
     async def is_active_member_of_clinic(
         self, *, user_id: uuid.UUID, clinic_id: uuid.UUID, request_id: str
     ) -> bool: ...
+
+    async def list_user_memberships(
+        self, *, user_id: uuid.UUID, request_id: str
+    ) -> list[UserClinicMembershipSummary]: ...
+
+    async def get_clinic_membership_context(
+        self, *, user_id: uuid.UUID, clinic_id: uuid.UUID, request_id: str
+    ) -> ActiveClinicMembershipContext | None: ...
 
     async def set_sessions_revoked_before(
         self,
@@ -163,9 +198,18 @@ class SqlAlchemyAuthRepository:
     async def _is_active_member_in_tx(
         self, session: AsyncSession, user_id: uuid.UUID, clinic_id: uuid.UUID
     ) -> bool:
-        """Fail-closed until Phase 2 Migration 0002 introduces `clinic_memberships`."""
-        _ = (session, user_id, clinic_id)
-        return False
+        """Live Phase 2 check: both clinic and membership MUST be `'active'`."""
+        stmt = (
+            select(ClinicMembership.id)
+            .join(Clinic, Clinic.id == ClinicMembership.clinic_id)
+            .where(
+                ClinicMembership.clinic_id == clinic_id,
+                ClinicMembership.user_id == user_id,
+                ClinicMembership.status == "active",
+                Clinic.status == "active",
+            )
+        )
+        return (await session.execute(stmt)).scalar_one_or_none() is not None
 
     async def get_user_state(
         self, *, user_id: uuid.UUID, request_id: str
@@ -188,9 +232,122 @@ class SqlAlchemyAuthRepository:
     async def is_active_member_of_clinic(
         self, *, user_id: uuid.UUID, clinic_id: uuid.UUID, request_id: str
     ) -> bool:
-        """Fail-closed until Phase 2 Migration 0002 introduces `clinic_memberships`."""
-        _ = (user_id, clinic_id, request_id)
-        return False
+        async with self._session_factory() as session:
+            async with session.begin():
+                await bind_tenant_context(
+                    session,
+                    TenantContext(
+                        contour="auth_discovery",
+                        user_id=user_id,
+                        request_id=request_id,
+                    ),
+                )
+                return await self._is_active_member_in_tx(session, user_id, clinic_id)
+
+    async def list_user_memberships(
+        self, *, user_id: uuid.UUID, request_id: str
+    ) -> list[UserClinicMembershipSummary]:
+        async with self._session_factory() as session:
+            async with session.begin():
+                await bind_tenant_context(
+                    session,
+                    TenantContext(
+                        contour="auth_discovery",
+                        user_id=user_id,
+                        request_id=request_id,
+                    ),
+                )
+                mem_rows = (
+                    await session.execute(
+                        select(ClinicMembership, Clinic)
+                        .join(Clinic, Clinic.id == ClinicMembership.clinic_id)
+                        .where(ClinicMembership.user_id == user_id)
+                        .order_by(Clinic.name.asc())
+                    )
+                ).all()
+                if not mem_rows:
+                    return []
+
+                mem_ids = [cm.id for cm, _ in mem_rows]
+                role_rows = (
+                    await session.execute(
+                        select(MembershipRole.membership_id, Role.code)
+                        .join(Role, Role.id == MembershipRole.role_id)
+                        .where(MembershipRole.membership_id.in_(mem_ids))
+                        .order_by(Role.code.asc())
+                    )
+                ).all()
+                roles_by_mem: dict[uuid.UUID, list[str]] = {}
+                for mid, code in role_rows:
+                    roles_by_mem.setdefault(mid, []).append(code)
+
+                return [
+                    UserClinicMembershipSummary(
+                        membership_id=cm.id,
+                        clinic_id=clinic.id,
+                        clinic_slug=clinic.slug,
+                        clinic_code=clinic.clinic_code,
+                        clinic_name=clinic.name,
+                        clinic_status=clinic.status,
+                        membership_status=cm.status,
+                        auth_version=cm.auth_version,
+                        role_codes=tuple(roles_by_mem.get(cm.id, ())),
+                    )
+                    for cm, clinic in mem_rows
+                ]
+
+    async def get_clinic_membership_context(
+        self, *, user_id: uuid.UUID, clinic_id: uuid.UUID, request_id: str
+    ) -> ActiveClinicMembershipContext | None:
+        async with self._session_factory() as session:
+            async with session.begin():
+                await bind_tenant_context(
+                    session,
+                    TenantContext(
+                        contour="auth_discovery",
+                        user_id=user_id,
+                        request_id=request_id,
+                    ),
+                )
+                row = (
+                    await session.execute(
+                        select(ClinicMembership, Clinic)
+                        .join(Clinic, Clinic.id == ClinicMembership.clinic_id)
+                        .where(
+                            ClinicMembership.user_id == user_id,
+                            ClinicMembership.clinic_id == clinic_id,
+                        )
+                    )
+                ).one_or_none()
+                if row is None:
+                    return None
+                cm, clinic = row
+                role_codes = tuple(
+                    (
+                        await session.execute(
+                            select(Role.code)
+                            .join(MembershipRole, MembershipRole.role_id == Role.id)
+                            .where(
+                                MembershipRole.clinic_id == clinic_id,
+                                MembershipRole.membership_id == cm.id,
+                            )
+                            .order_by(Role.code.asc())
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                return ActiveClinicMembershipContext(
+                    clinic_id=clinic.id,
+                    clinic_slug=clinic.slug,
+                    clinic_code=clinic.clinic_code,
+                    clinic_name=clinic.name,
+                    clinic_status=clinic.status,
+                    membership_id=cm.id,
+                    membership_status=cm.status,
+                    auth_version=cm.auth_version,
+                    role_codes=role_codes,
+                )
 
     async def set_sessions_revoked_before(
         self,
@@ -322,8 +479,6 @@ class SqlAlchemyAuthRepository:
                     raise RepositoryConcurrentSwitchError("Clinic switch superseded mid-flight.")
 
                 if not await self._is_active_member_in_tx(session, user_id, target_clinic_id):
-                    # Membership suspended during GoTrue network call -> persist fail-closed
-                    # active_clinic_id = NULL and bump version BEFORE raising outside begin().
                     security.active_clinic_id = None
                     security.active_clinic_session_version += 1
                     security.updated_at = datetime.now(UTC)

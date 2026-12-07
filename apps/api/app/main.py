@@ -23,6 +23,9 @@ from app.modules.auth.repository import AuthRepository, SqlAlchemyAuthRepository
 from app.modules.auth.router import router as auth_router
 from app.modules.auth.service import AuthService
 from app.modules.health.router import router as health_router
+from app.modules.tenants.repository import SqlAlchemyTenantRepository, TenantRepository
+from app.modules.tenants.router import router as tenants_router
+from app.modules.tenants.service import TenantService
 
 logger = get_logger(__name__)
 
@@ -35,6 +38,7 @@ def create_app(
     session_binding_manager: SessionBindingManager | None = None,
     auth_client: SupabaseAuthClient | None = None,
     auth_repository: AuthRepository | None = None,
+    tenant_repository: TenantRepository | None = None,
     db_readiness_check: Callable[[], Awaitable[bool]] | None = None,
     enable_maintenance_loop: bool = True,
 ) -> FastAPI:
@@ -56,6 +60,7 @@ def create_app(
     )
     gotrue_client = auth_client or HttpxSupabaseAuthClient(settings=cfg)
     repo = auth_repository or SqlAlchemyAuthRepository(get_session_factory())
+    t_repo = tenant_repository or SqlAlchemyTenantRepository(get_session_factory())
     auth_service = AuthService(
         settings=cfg,
         auth_client=gotrue_client,
@@ -64,6 +69,7 @@ def create_app(
         repository=repo,
         rate_limiter=limiter,
     )
+    tenant_service = TenantService(repository=t_repo)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -105,6 +111,8 @@ def create_app(
     app.state.auth_client = gotrue_client
     app.state.auth_repository = repo
     app.state.auth_service = auth_service
+    app.state.tenant_repository = t_repo
+    app.state.tenant_service = tenant_service
     app.state.db_readiness_check = db_readiness_check or check_database_readiness
 
     # Middleware order: outer CORS wraps inner security/rate-limit middleware so 429/503/401
@@ -137,6 +145,7 @@ def create_app(
     register_exception_handlers(app)
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(tenants_router)
 
     return app
 

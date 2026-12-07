@@ -50,8 +50,10 @@ from app.modules.auth.schemas import (
     MfaEnrollResponse,
     MfaFactorResponse,
     MfaStatusResponse,
+    UserClinicMembershipResponse,
     UserProfileResponse,
 )
+from app.modules.rbac.catalog import resolve_permissions_for_roles, roles_require_mfa
 
 logger = get_logger(__name__)
 
@@ -123,9 +125,24 @@ class AuthService:
             issued_at=issued_at,
         )
 
-    @staticmethod
-    def build_me_response(principal: AuthenticatedPrincipal) -> AuthMeResponse:
+    async def get_me(
+        self, *, principal: AuthenticatedPrincipal, request_id: str
+    ) -> AuthMeResponse:
         st = principal.user_state
+        memberships = await self.repository.list_user_memberships(
+            user_id=st.user_id,
+            request_id=request_id,
+        )
+        active_clinic_requires_mfa = (
+            st.active_clinic_id is not None
+            and principal.claims.aal != "aal2"
+            and any(
+                m.clinic_id == st.active_clinic_id
+                and m.membership_status == "active"
+                and roles_require_mfa(m.role_codes)
+                for m in memberships
+            )
+        )
         return AuthMeResponse(
             user_id=st.user_id,
             email=st.email,
@@ -133,7 +150,7 @@ class AuthService:
             is_platform_admin=st.is_platform_admin,
             aal=_coerce_aal(principal.claims.aal),
             mfa_enforced_by_role=st.mfa_enforced_by_role,
-            mfa_required=principal.mfa_required,
+            mfa_required=principal.mfa_required or active_clinic_requires_mfa,
             idle_timeout_minutes=st.idle_timeout_minutes,
             profile=UserProfileResponse(
                 full_name=st.full_name,
@@ -146,6 +163,21 @@ class AuthService:
                 active_clinic_session_version=st.active_clinic_session_version,
                 active_clinic_switched_at=st.active_clinic_switched_at,
             ),
+            memberships=[
+                UserClinicMembershipResponse(
+                    membership_id=m.membership_id,
+                    clinic_id=m.clinic_id,
+                    clinic_slug=m.clinic_slug,
+                    clinic_code=m.clinic_code,
+                    clinic_name=m.clinic_name,
+                    clinic_status=m.clinic_status,
+                    membership_status=m.membership_status,
+                    auth_version=m.auth_version,
+                    roles=list(m.role_codes),
+                    permissions=sorted(resolve_permissions_for_roles(m.role_codes)),
+                )
+                for m in memberships
+            ],
         )
 
     def _build_token_response(
@@ -555,6 +587,44 @@ class AuthService:
                 detail="Complete MFA verification before switching clinics.",
             )
 
+        # Role-level MFA guard (NEG-17): an AAL1 session cannot switch into an MFA-mandatory
+        # target role (clinic_owner/clinic_admin) OR revoke an active MFA-mandatory clinic session!
+        if principal.claims.aal != "aal2":
+            target_ctx = await self.repository.get_clinic_membership_context(
+                user_id=principal.user_state.user_id,
+                clinic_id=target_clinic_id,
+                request_id=request_id,
+            )
+            if (
+                target_ctx is not None
+                and target_ctx.membership_status == "active"
+                and roles_require_mfa(target_ctx.role_codes)
+            ):
+                raise ProblemError(
+                    status_code=403,
+                    code="MFA_REQUIRED",
+                    title="Multi-factor authentication required",
+                    detail="Target clinic role requires an AAL2 MFA-verified session.",
+                )
+            current_cid = principal.user_state.active_clinic_id
+            if current_cid is not None and current_cid != target_clinic_id:
+                current_ctx = await self.repository.get_clinic_membership_context(
+                    user_id=principal.user_state.user_id,
+                    clinic_id=current_cid,
+                    request_id=request_id,
+                )
+                if (
+                    current_ctx is not None
+                    and current_ctx.membership_status == "active"
+                    and roles_require_mfa(current_ctx.role_codes)
+                ):
+                    raise ProblemError(
+                        status_code=403,
+                        code="MFA_REQUIRED",
+                        title="Multi-factor authentication required",
+                        detail="Active clinic role requires AAL2 MFA before switching clinics.",
+                    )
+
         if not refresh_token:
             raise ProblemError(
                 status_code=401,
@@ -706,4 +776,4 @@ class AuthService:
             access_token=principal.access_token,
             raw_session_binding=principal.raw_session_binding,
         )
-        return self.build_me_response(updated_principal)
+        return await self.get_me(principal=updated_principal, request_id=request_id)

@@ -1,16 +1,21 @@
-"""Authentication, MFA AAL2, Origin CSRF, and Owner-modified ADR-03 dependencies.
+"""Authentication, MFA AAL2, Origin CSRF, Owner-modified ADR-03 & Tenant RBAC dependencies.
 
-Security enforcement contract (Owner-modified ADR-03):
+Security enforcement contract (Phase 1 + Phase 2):
 - Every protected request MUST present BOTH:
   1) `Authorization: Bearer <supabase_access_jwt>` (verified asymmetrically via JWKS)
   2) `X-Clinic-Session: <fastapi_signed_binding>` (verified via HMAC-SHA256 + `ath` digest match)
-- FastAPI NEVER relies on integer-second `jwt.iat < active_clinic_switched_at` for clinic-switch
-  invalidation. Instead, EVERY protected request checks:
-  - `binding.clinic_session_version == db.active_clinic_session_version`
-  - `binding.clinic_id == db.active_clinic_id`
+- `get_current_principal` enforces on EVERY protected request:
+  - `users.status == 'active'`
   - microsecond-precision `binding.issued_at > db.sessions_revoked_before` (NEG-04B)
-- Clinic routes additionally enforce `binding.clinic_id == route clinic_id == db.active_clinic_id`
-  and live active clinic membership (`is_active_member_of_clinic`).
+  - `binding.clinic_session_version == db.active_clinic_session_version` (ADR-03)
+  - `binding.clinic_id == db.active_clinic_id` (ADR-03)
+- `require_active_clinic_access` enforces on EVERY `/api/v1/clinics/{clinic_id}/*` route:
+  - `active_clinic_id == path clinic_id` (`403 ACTIVE_CLINIC_MISMATCH`)
+  - live `clinic_memberships.status == 'active'` (`403 CLINIC_MEMBERSHIP_REQUIRED`)
+  - live `clinics.status == 'active'` (`403 CLINIC_INACTIVE`)
+  - live `membership_roles` -> canonical 74-permission set (strictly scoped to `clinic_id`!)
+  - `aal2` MFA if account flag, platform admin, OR any active role in `clinic_id` requires MFA
+    (`clinic_owner`, `clinic_admin` -> `403 MFA_REQUIRED`, NEG-17)
 """
 
 from __future__ import annotations
@@ -24,7 +29,12 @@ from app.core.config import Settings
 from app.core.errors import ProblemError
 from app.core.security.jwks import JWKSJwtVerifier, VerifiedTokenClaims
 from app.core.security.session_binding import SessionBindingManager, VerifiedSessionBinding
-from app.modules.auth.repository import AuthRepository, AuthUserState
+from app.modules.auth.repository import (
+    ActiveClinicMembershipContext,
+    AuthRepository,
+    AuthUserState,
+)
+from app.modules.rbac.catalog import resolve_permissions_for_roles, roles_require_mfa
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +49,27 @@ class AuthenticatedPrincipal:
     def mfa_required(self) -> bool:
         requires_mfa = self.user_state.mfa_enforced_by_role or self.user_state.is_platform_admin
         return requires_mfa and self.claims.aal != "aal2"
+
+
+@dataclass(frozen=True, slots=True)
+class TenantPrincipal:
+    """Verified active-clinic principal carrying live clinic membership, roles, & permissions."""
+
+    principal: AuthenticatedPrincipal
+    clinic_ctx: ActiveClinicMembershipContext
+    permissions: frozenset[str]
+
+    @property
+    def user_id(self) -> uuid.UUID:
+        return self.principal.user_state.user_id
+
+    @property
+    def clinic_id(self) -> uuid.UUID:
+        return self.clinic_ctx.clinic_id
+
+    @property
+    def role_codes(self) -> tuple[str, ...]:
+        return self.clinic_ctx.role_codes
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -163,7 +194,7 @@ async def get_current_principal(
 async def require_aal2_if_enforced(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ) -> AuthenticatedPrincipal:
-    """Enforce NEG-17: privileged/clinical roles MUST hold AAL2 before protected routes."""
+    """Enforce NEG-17: privileged accounts MUST hold AAL2 before protected routes."""
     if principal.mfa_required:
         raise ProblemError(
             status_code=403,
@@ -179,14 +210,8 @@ async def require_active_clinic_access(
     clinic_id: uuid.UUID = Path(...),
     principal: AuthenticatedPrincipal = Depends(require_aal2_if_enforced),
     repo: AuthRepository = Depends(get_auth_repository),
-) -> AuthenticatedPrincipal:
-    """Enforce Owner-modified ADR-03 single-active-clinic access on `/api/v1/clinics/{id}/*`.
-
-    `get_current_principal` has already verified the cryptographic session binding signature,
-    `ath` digest match, `binding.clinic_session_version == db.active_clinic_session_version`,
-    and `binding.clinic_id == db.active_clinic_id`. Here we additionally verify the route's
-    `clinic_id` matches the active clinic AND the user's membership is still active.
-    """
+) -> TenantPrincipal:
+    """Enforce Owner-modified ADR-03, live membership, clinic status, roles, and role-MFA."""
     state = principal.user_state
     if (
         state.active_clinic_id is None
@@ -201,12 +226,12 @@ async def require_active_clinic_access(
         )
 
     request_id = getattr(request.state, "request_id", "")
-    is_member = await repo.is_active_member_of_clinic(
+    clinic_ctx = await repo.get_clinic_membership_context(
         user_id=state.user_id,
         clinic_id=clinic_id,
         request_id=request_id,
     )
-    if not is_member:
+    if clinic_ctx is None or clinic_ctx.membership_status != "active":
         raise ProblemError(
             status_code=403,
             code="CLINIC_MEMBERSHIP_REQUIRED",
@@ -214,4 +239,26 @@ async def require_active_clinic_access(
             detail="You do not hold an active membership for this clinic.",
         )
 
-    return principal
+    if clinic_ctx.clinic_status != "active":
+        raise ProblemError(
+            status_code=403,
+            code="CLINIC_INACTIVE",
+            title="Clinic unavailable",
+            detail="This clinic is currently not active.",
+        )
+
+    # Enforce AAL2 MFA whenever ANY role held in this clinic mandates MFA (Owner / Admin)
+    if roles_require_mfa(clinic_ctx.role_codes) and principal.claims.aal != "aal2":
+        raise ProblemError(
+            status_code=403,
+            code="MFA_REQUIRED",
+            title="Multi-factor authentication required",
+            detail="Your role in this clinic requires an AAL2 MFA-verified session.",
+        )
+
+    permissions = resolve_permissions_for_roles(clinic_ctx.role_codes)
+    return TenantPrincipal(
+        principal=principal,
+        clinic_ctx=clinic_ctx,
+        permissions=permissions,
+    )

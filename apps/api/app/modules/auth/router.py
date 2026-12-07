@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Path, Request, Response, status
 
 from app.modules.auth.dependencies import (
     AuthenticatedPrincipal,
+    TenantPrincipal,
     get_current_principal,
     require_active_clinic_access,
     validate_cookie_origin,
@@ -238,10 +239,14 @@ async def switch_active_clinic(
 
 @router.get("/api/v1/auth/me", response_model=AuthMeResponse)
 async def get_me(
+    request: Request,
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     service: AuthService = Depends(get_auth_service),
 ) -> AuthMeResponse:
-    return service.build_me_response(principal)
+    return await service.get_me(
+        principal=principal,
+        request_id=getattr(request.state, "request_id", ""),
+    )
 
 
 @router.patch("/api/v1/auth/profile", response_model=AuthMeResponse)
@@ -266,12 +271,14 @@ async def update_profile(
 )
 async def clinic_session_check(
     clinic_id: uuid.UUID = Path(...),
-    principal: AuthenticatedPrincipal = Depends(require_active_clinic_access),
+    tenant: TenantPrincipal = Depends(require_active_clinic_access),
 ) -> ClinicSessionCheckResponse:
-    """Phase 1 protected clinic-context probe proving ADR-03 & NEG-17 enforcement."""
+    """Protected clinic-context probe proving ADR-03, live membership & NEG-17 enforcement."""
     return ClinicSessionCheckResponse(
         clinic_id=clinic_id,
-        user_id=principal.user_state.user_id,
-        aal="aal2" if principal.claims.aal == "aal2" else "aal1",
-        active_clinic_session_version=principal.user_state.active_clinic_session_version,
+        user_id=tenant.user_id,
+        aal="aal2" if tenant.principal.claims.aal == "aal2" else "aal1",
+        active_clinic_session_version=tenant.principal.user_state.active_clinic_session_version,
+        membership_auth_version=tenant.clinic_ctx.auth_version,
+        roles=list(tenant.role_codes),
     )
