@@ -1,4 +1,4 @@
-name: ClinicSphere Phase 1 CI
+name: ClinicSphere CI
 
 on:
   push:
@@ -8,11 +8,15 @@ on:
 
 jobs:
   backend-ci:
-    name: Backend Lint, AST SQLi Ban, Unit & Real PostgreSQL 16 Tests
+    name: Backend Lint, AST SQLi Ban, Unit & Real PostgreSQL ${{ matrix.postgres_version }} Tests
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres_version: ["16", "17"]
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:${{ matrix.postgres_version }}-alpine
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: ci_postgres_password
@@ -39,17 +43,23 @@ jobs:
 
       - name: Run Ruff lint
         working-directory: apps/api
-        run: ruff check app tests scripts
+        run: ruff check app tests scripts alembic
 
       - name: Run AST SQL-injection safety check
         working-directory: apps/api
         run: python scripts/check_ast_sql_safety.py
 
-      - name: Provision 4 least-privilege PostgreSQL 16 roles & extensions
+      - name: Verify PostgreSQL ${{ matrix.postgres_version }} & provision 4 least-privilege roles & extensions
         env:
           PGPASSWORD: ci_postgres_password
         run: |
-          psql -h 127.0.0.1 -U postgres -d clinicsphere_ci -f infra/docker/postgres/01_roles_and_extensions.sql
+          SERVER_VERSION="$(psql -h 127.0.0.1 -U postgres -d clinicsphere_ci -tAc 'SHOW server_version;')"
+          echo "Connected PostgreSQL server_version: ${SERVER_VERSION}"
+          case "${SERVER_VERSION}" in
+            ${{ matrix.postgres_version }}.*) ;;
+            *) echo "Expected PostgreSQL ${{ matrix.postgres_version }}.x, got ${SERVER_VERSION}" >&2; exit 1 ;;
+          esac
+          psql -h 127.0.0.1 -U postgres -d clinicsphere_ci -v ON_ERROR_STOP=1 -f infra/docker/postgres/01_roles_and_extensions.sql
 
       - name: Run Alembic migrations up, down, and up as clinicsphere_migrator
         working-directory: apps/api
@@ -60,7 +70,7 @@ jobs:
           alembic downgrade base
           alembic upgrade head
 
-      - name: Run complete pytest suite (including real PostgreSQL 16 RLS tests)
+      - name: Run complete pytest suite (including real PostgreSQL ${{ matrix.postgres_version }} RLS tests)
         working-directory: apps/api
         env:
           APP_ENV: test
