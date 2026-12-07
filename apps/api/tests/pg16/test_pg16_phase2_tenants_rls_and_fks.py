@@ -91,7 +91,7 @@ async def test_pg16_phase2_force_rls_seeded_catalog_and_least_privilege_grants()
                     )
                 )
             ).fetchall()
-            assert rls_rows == [(tbl, True, True) for tbl in PHASE2_TABLES]
+            assert set(rls_rows) == {(tbl, True, True) for tbl in PHASE2_TABLES}
 
         # 2) Seeded catalog counts visible under valid contour (5 roles, 74 canonical permissions)
         async with app_sessions() as session:
@@ -561,8 +561,10 @@ async def test_pg16_phase2_concurrent_owner_removal_preserves_last_active_owner(
                                          AND holder.pid = :blocker_pid
                                          AND waiter.locktype = 'advisory'
                                          AND waiter.granted = false
+                                         AND waiter.database = holder.database
                                          AND waiter.classid = holder.classid
                                          AND waiter.objid = holder.objid
+                                         AND waiter.objsubid = holder.objsubid
                                         """
                                     ),
                                     {"blocker_pid": blocker_pid},

@@ -583,6 +583,10 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.execute("DROP POLICY IF EXISTS user_profiles_tenant_staff_co_member_select ON user_profiles")
     op.execute("DROP POLICY IF EXISTS users_tenant_staff_co_member_select ON users")
+    op.execute("DROP POLICY IF EXISTS clinics_auth_discovery_select ON clinics")
+    op.execute(
+        "DROP POLICY IF EXISTS membership_roles_auth_discovery_select ON membership_roles"
+    )
     op.drop_constraint(
         "fk_user_security_active_clinic_membership",
         "user_security_settings",
